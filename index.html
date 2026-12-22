@@ -1080,7 +1080,7 @@ body.th-paper #tabbar.dock .askai span{color:#64748B}
 <script>
 (function(){
 "use strict";
-var BUILD = "1.269";                       // is page ka apna build
+var BUILD = "1.270";                       // is page ka apna build
 var SNAP_TEXT = "";                        // Drive se aaya locked text (ek baar)
 var DEMO = /[?&]demo=1/.test(location.search);   // sirf testing ke liye
 /* 1.263: sirf screenshot ke liye - ?rig=1 do entry daal deta hai, taaki row par
@@ -2281,7 +2281,7 @@ function push(title, renderFn, csv, bind){
   draw();
 }
 /* 1.267: the phone scan screen lives in its own script; it needs these. */
-try{ window.PH_INTERNAL={push:push,pop:pop,esc:esc,QUEUE:QUEUE,saveQueue:saveQueue,newSyncId:newSyncId,syncAfterPull:syncAfterPull,draw:draw,partyLedgerList:partyLedgerList,allLedgerList:allLedgerList,ledgerFromNarration:ledgerFromNarration,pushEntry:function(e){ try{ QUEUE.push(e); saveQueue(); }catch(err){} },queueCount:function(){ try{ return QUEUE.length; }catch(err){ return -1; } }}; }catch(e){}
+try{ window.PH_INTERNAL={push:push,pop:pop,esc:esc,QUEUE:QUEUE,saveQueue:saveQueue,newSyncId:newSyncId,syncAfterPull:syncAfterPull,draw:draw,partyLedgerList:partyLedgerList,allLedgerList:allLedgerList,ledgerFromNarration:ledgerFromNarration,pushEntry:function(e){ try{ QUEUE.push(e); saveQueue(); }catch(err){} },queueCount:function(){ try{ return QUEUE.length; }catch(err){ return -1; } },entries:function(){ try{ return QUEUE.slice(); }catch(err){ return []; } }}; }catch(e){}
 function pop(){
   if(stack.length > 1){
     /* browser ki history se hi wapas, taaki history aur stack saath chalein */
@@ -11167,15 +11167,105 @@ function phScanReadFile(){
   };
   fr.readAsArrayBuffer(file);
 }
+/* ---------- 1.270: every scan row says where it stands ----------
+   Three states, and nothing leaves the list without saying why:
+     todo   - still to do: no ledger, not sendable
+     done   - an entry was made from this phone (row leaves the list)
+     exists - the invoice already existed: matched to a Tally voucher or an entry
+              already on the PC, and the row says which one
+     failed - it was sent and did not become an entry; the row stays with the reason */
+function phScanYmd(v){
+  if(!v) return "";
+  var s = String(v).trim();
+  var m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(m) return m[1]+m[2]+m[3];
+  m = s.match(/^(\d{1,2})[-\/ ]([A-Za-z]{3,})[-\/ ](\d{2,4})$/);
+  if(m){
+    var mon = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"].indexOf(m[2].slice(0,3).toLowerCase());
+    if(mon >= 0){
+      var y = m[3].length === 2 ? "20"+m[3] : m[3];
+      return y + ("0"+(mon+1)).slice(-2) + ("0"+m[1]).slice(-2);
+    }
+  }
+  m = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{2,4})$/);
+  if(m){ var yy = m[3].length===2 ? "20"+m[3] : m[3]; return yy + ("0"+m[2]).slice(-2) + ("0"+m[1]).slice(-2); }
+  return "";
+}
+function phScanSame(a, b){ return Math.abs((Number(a)||0) - (Number(b)||0)) < 0.005; }
+function phScanTallyMatch(r){
+  var vs = (typeof D !== "undefined" && D && D.vouchers) ? D.vouchers : [];
+  var d = phScanYmd(r.date), amt = r.debit || r.credit || 0;
+  if(!d || !amt) return null;
+  for(var i=0;i<vs.length;i++){
+    var v = vs[i];
+    if(phScanYmd(v.date || v.ymd) !== d) continue;
+    if(!phScanSame(v.amount, amt)) continue;
+    var vp = (v.party || v.ledger || "").trim().toLowerCase();
+    var rp = (r.party || "").trim().toLowerCase();
+    if(vp && rp && vp !== rp) continue;
+    return v;
+  }
+  return null;
+}
+function phScanPcMatch(r){
+  var PH = window.PH_INTERNAL; if(!PH || !PH.entries) return null;
+  var d = phScanYmd(r.date), amt = r.debit || r.credit || 0;
+  if(!d || !amt) return null;
+  var es = PH.entries() || [];
+  for(var i=0;i<es.length;i++){
+    var e = es[i];
+    if(!e || e.from_scan === false) continue;
+    if(phScanYmd(e.date) !== d) continue;
+    if(!phScanSame(e.amount, amt)) continue;
+    return e;
+  }
+  return null;
+}
+function phScanStateOf(r){
+  if(r.state === "done") return {state:"done"};
+  if(r.state === "failed") return {state:"failed", why:r.why || "It did not become an entry."};
+  var v = phScanTallyMatch(r);
+  if(v){
+    var no = (v.no || v.number || "").toString();
+    return {state:"exists", where:"Already in Tally",
+            what:(v.type ? v.type + " " : "") + (no ? no : "(voucher with no number in this sync)"),
+            how:"matched on date and amount"};
+  }
+  var e = phScanPcMatch(r);
+  if(e) return {state:"exists", where:"Created on the PC",
+                what:"entry " + String(e.id || "").slice(0,10), how:"matched on date and amount"};
+  return {state:"todo"};
+}
 function phScanPaint(){
   var PH=window.PH_INTERNAL; if(!PH) return;
   var LEDGERS = PH.allLedgerList ? PH.allLedgerList() : (PH.partyLedgerList ? PH.partyLedgerList() : []);
   var box = document.getElementById("phScanList");
   if(!box) return;
   var h = "";
+  var nDone = 0, nExists = 0, nTodo = 0;
   SCAN_PH.rows.forEach(function(r, i){
+    var st = phScanStateOf(r);
+    if(st.state === "done"){ nDone++; return; }   /* entry ban gaya: row list se hat jaati hai */
     var side = r.debit ? "Dr" : (r.credit ? "Cr" : "");
     var amt = r.debit || r.credit;
+    if(st.state === "exists"){ nExists++; } else if(st.state === "failed"){ } else { nTodo++; }
+    var stateLine = "";
+    if(st.state === "exists"){
+      stateLine = '<div class="pickmsg" data-state="' + i + '" style="margin-top:6px;font-weight:600">'
+        + PH.esc(st.where) + ' \u00b7 ' + PH.esc(st.what)
+        + '<div class="muted" style="font-weight:400;font-size:11.5px">' + PH.esc(st.how) + '. Nothing was sent for this row.</div></div>';
+    } else if(st.state === "failed"){
+      stateLine = '<div class="pickmsg bad" data-state="' + i + '" style="margin-top:6px">Not made: '
+        + PH.esc(st.why) + '</div>';
+    }
+    if(st.state === "exists" || st.state === "failed"){
+      h += '<div class="glass" style="padding:10px;margin-bottom:8px">'
+        + '<div style="font-size:12.5px;line-height:1.45">'
+        + '<b>' + PH.esc(r.date) + '</b> \u00b7 ' + PH.esc(side) + ' ' + PH.esc(inr2(amt)) + '<br>'
+        + '<span class="muted">' + PH.esc((r.narration||"").slice(0,110)) + '</span></div>'
+        + stateLine + '</div>';
+      return;
+    }
     h += '<div class="glass" style="padding:10px;margin-bottom:8px">'
       + '<label style="display:flex;gap:8px;align-items:flex-start">'
       + '<input type="checkbox" data-scan="' + i + '"' + (r.tick?" checked":"") + ((r.party||"")? "" : " disabled") + ' style="margin-top:3px">'
@@ -11201,7 +11291,10 @@ function phScanPaint(){
       + '</div>';
   });
   h += '<button class="btn primary" id="phScanSend" style="margin-top:6px">Send the ticked rows to the PC</button>';
+  h += '<button class="btn" id="phScanClear" style="margin-top:8px;width:100%">Clear the list</button>';
   h += '<div class="muted" id="phScanSendMsg" style="margin-top:8px;font-size:12.5px"></div>';
+  h += '<div class="muted" style="margin-top:6px;font-size:11.5px">'
+     + nTodo + ' still to do \u00b7 ' + nExists + ' already existed \u00b7 ' + nDone + ' done from this phone (gone from the list)</div>';
   box.innerHTML = h;
   box.querySelectorAll("input[data-scan]").forEach(function(cb){
     cb.onchange = function(){ var i = +cb.getAttribute("data-scan"); SCAN_PH.rows[i].tick = cb.checked; };
@@ -11301,6 +11394,23 @@ function phScanPaint(){
   }
   var b = document.getElementById("phScanSend");
   if(b) b.onclick = phScanSend;
+  var cb = document.getElementById("phScanClear");
+  if(cb) cb.onclick = phScanClear;
+}
+/* Clear wipes the whole on-screen list, pending rows included. Entries already
+   made stay on the PC; this is a start-over for the screen, so no confirm dance,
+   but it says once what it did. */
+function phScanClear(){
+  var msg = document.getElementById("phScanSendMsg");
+  var safe = (SCAN_PH.sent || 0);
+  SCAN_PH.rows = []; SCAN_PH.opening = 0; SCAN_PH.closing = 0; SCAN_PH.dr = 0; SCAN_PH.cr = 0;
+  SCAN_PH.has = false; SCAN_PH.name = ""; SCAN_PH.sent = 0;
+  phScanPaint();
+  var m2 = document.getElementById("phScanSendMsg");
+  var t = "List cleared.";
+  if(safe > 0) t += " " + safe + (safe===1?" entry":" entries") + " already sent to the PC " + (safe===1?"is":"are") + " safe.";
+  if(m2) m2.textContent = t;
+  else if(msg) msg.textContent = t;
 }
 function phScanSend(){
   var PH = window.PH_INTERNAL; if(!PH) return;
@@ -11315,9 +11425,11 @@ function phScanSend(){
       bills:[], bill_total:0, on_account:(r.debit||r.credit), through:{through:""}, bank_ledger:"",
       instrument:"", instrument_ref:"", instrument_date:"", to_ledger:"", exported:false, sent:false,
       sync_id:PH.newSyncId(), typed_at:new Date().toISOString(), from_scan:true});
+    r.state = "done"; SCAN_PH.sent = (SCAN_PH.sent||0) + 1;
     n++;
   });
   if(msg) msg.textContent = n + (n===1?" entry":" entries") + " saved on this phone. They go to the PC like any other entry and wait for your YES there.";
+  setTimeout(function(){ if(SCAN_PH.has) phScanPaint(); }, 350);
   setTimeout(function(){ PH.syncAfterPull(); }, 100);
 }
 
