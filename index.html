@@ -11192,10 +11192,22 @@ function phScanYmd(v){
   return "";
 }
 function phScanSame(a, b){ return Math.abs((Number(a)||0) - (Number(b)||0)) < 0.005; }
+function phScanWords(t){
+  return String(t||"").toLowerCase().split(/[^a-z0-9]+/).filter(function(w){ return w.length >= 4; });
+}
+function phScanShares(a, b){
+  var wa = phScanWords(a), wb = phScanWords(b);
+  for(var i=0;i<wa.length;i++){ if(wb.indexOf(wa[i]) >= 0) return true; }
+  return false;
+}
+/* Ek hi din, ek hi rakam par kai voucher ho sakte hain. Jab Tally ne narration
+   bheji ho aur statement row par bhi narration ho, wahi tay karti hai kaunsa
+   voucher hai. Jo fields kaam aayi, wahi row par likhi jaati hain - jhooth nahi. */
 function phScanTallyMatch(r){
   var vs = (typeof D !== "undefined" && D && D.vouchers) ? D.vouchers : [];
   var d = phScanYmd(r.date), amt = r.debit || r.credit || 0;
   if(!d || !amt) return null;
+  var cands = [];
   for(var i=0;i<vs.length;i++){
     var v = vs[i];
     if(phScanYmd(v.date || v.ymd) !== d) continue;
@@ -11203,9 +11215,20 @@ function phScanTallyMatch(r){
     var vp = (v.party || v.ledger || "").trim().toLowerCase();
     var rp = (r.party || "").trim().toLowerCase();
     if(vp && rp && vp !== rp) continue;
-    return v;
+    cands.push(v);
   }
-  return null;
+  if(!cands.length) return null;
+  if(cands.length === 1){
+    var one = cands[0];
+    var usedNar = !!(one.note && r.narration && phScanShares(one.note, r.narration));
+    return {v:one, on: usedNar ? "date, amount and narration" : "date and amount"};
+  }
+  for(var k=0;k<cands.length;k++){
+    if(cands[k].note && r.narration && phScanShares(cands[k].note, r.narration)){
+      return {v:cands[k], on:"date, amount and narration"};
+    }
+  }
+  return {v:cands[0], on:"date and amount"};   /* ek hi rakam par kai: pehla, aur row par saaf likha */
 }
 function phScanPcMatch(r){
   var PH = window.PH_INTERNAL; if(!PH || !PH.entries) return null;
@@ -11224,12 +11247,12 @@ function phScanPcMatch(r){
 function phScanStateOf(r){
   if(r.state === "done") return {state:"done"};
   if(r.state === "failed") return {state:"failed", why:r.why || "It did not become an entry."};
-  var v = phScanTallyMatch(r);
-  if(v){
-    var no = (v.no || v.number || "").toString();
+  var m = phScanTallyMatch(r);
+  if(m){
+    var v = m.v, no = (v.no || v.number || "").toString();
     return {state:"exists", where:"Already in Tally",
             what:(v.type ? v.type + " " : "") + (no ? no : "(voucher with no number in this sync)"),
-            how:"matched on date and amount"};
+            how:"matched on " + m.on};
   }
   var e = phScanPcMatch(r);
   if(e) return {state:"exists", where:"Created on the PC",
